@@ -2,39 +2,27 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package httpresponse defines an Analyzer that checks for mistakes
-// using HTTP responses.
 package httpresponse
 
 import (
+	_ "embed"
 	"go/ast"
 	"go/types"
+	"slices"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
 	"golang.org/x/tools/go/ast/inspector"
+	"golang.org/x/tools/internal/analysis/analyzerutil"
 	"golang.org/x/tools/internal/typesinternal"
 )
 
-const Doc = `check for mistakes using HTTP responses
-
-A common mistake when using the net/http package is to defer a function
-call to close the http.Response Body before checking the error that
-determines whether the response is valid:
-
-	resp, err := http.Head(url)
-	defer resp.Body.Close()
-	if err != nil {
-		log.Fatal(err)
-	}
-	// (defer statement belongs here)
-
-This checker helps uncover latent nil dereference bugs by reporting a
-diagnostic for such mistakes.`
+//go:embed doc.go
+var doc string
 
 var Analyzer = &analysis.Analyzer{
 	Name:     "httpresponse",
-	Doc:      Doc,
+	Doc:      analyzerutil.MustExtractDoc(doc, "httpresponse"),
 	URL:      "https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/httpresponse",
 	Requires: []*analysis.Analyzer{inspect.Analyzer},
 	Run:      run,
@@ -107,8 +95,8 @@ func run(pass *analysis.Pass) (any, error) {
 // returns (*http.Response, error).
 func isHTTPFuncOrMethodOnClient(info *types.Info, expr *ast.CallExpr) bool {
 	fun, _ := expr.Fun.(*ast.SelectorExpr)
-	sig, _ := info.Types[fun].Type.(*types.Signature)
-	if sig == nil {
+	sig, ok := info.Types[fun].Type.(*types.Signature)
+	if !ok {
 		return false // the call is not of the form x.f()
 	}
 
@@ -116,8 +104,7 @@ func isHTTPFuncOrMethodOnClient(info *types.Info, expr *ast.CallExpr) bool {
 	if res.Len() != 2 {
 		return false // the function called does not return two values.
 	}
-	isPtr, named := typesinternal.ReceiverNamed(res.At(0))
-	if !isPtr || named == nil || !typesinternal.IsTypeNamed(named, "net/http", "Response") {
+	if !typesinternal.IsPointerToNamed(res.At(0).Type(), "net/http", "Response") {
 		return false // the first return type is not *http.Response.
 	}
 
@@ -144,8 +131,8 @@ func isHTTPFuncOrMethodOnClient(info *types.Info, expr *ast.CallExpr) bool {
 // node, along with the number of call expressions encountered.
 func restOfBlock(stack []ast.Node) ([]ast.Stmt, int) {
 	var ncalls int
-	for i := len(stack) - 1; i >= 0; i-- {
-		if b, ok := stack[i].(*ast.BlockStmt); ok {
+	for i, n := range slices.Backward(stack) {
+		if b, ok := n.(*ast.BlockStmt); ok {
 			for j, v := range b.List {
 				if v == stack[i+1] {
 					return b.List[j:], ncalls
@@ -154,7 +141,7 @@ func restOfBlock(stack []ast.Node) ([]ast.Stmt, int) {
 			break
 		}
 
-		if _, ok := stack[i].(*ast.CallExpr); ok {
+		if _, ok := n.(*ast.CallExpr); ok {
 			ncalls++
 		}
 	}

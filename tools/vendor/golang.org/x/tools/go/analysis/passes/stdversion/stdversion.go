@@ -2,11 +2,10 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package stdversion reports uses of standard library symbols that are
-// "too new" for the Go version in force in the referring file.
 package stdversion
 
 import (
+	_ "embed"
 	"go/ast"
 	"go/build"
 	"go/types"
@@ -15,27 +14,18 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
 	"golang.org/x/tools/go/ast/inspector"
+	"golang.org/x/tools/internal/analysis/analyzerutil"
+	"golang.org/x/tools/internal/stdlib"
 	"golang.org/x/tools/internal/typesinternal"
 	"golang.org/x/tools/internal/versions"
 )
 
-const Doc = `report uses of too-new standard library symbols
-
-The stdversion analyzer reports references to symbols in the standard
-library that were introduced by a Go release higher than the one in
-force in the referring file. (Recall that the file's Go version is
-defined by the 'go' directive its module's go.mod file, or by a
-"//go:build go1.X" build tag at the top of the file.)
-
-The analyzer does not report a diagnostic for a reference to a "too
-new" field or method of a type that is itself "too new", as this may
-have false positives, for example if fields or methods are accessed
-through a type alias that is guarded by a Go version constraint.
-`
+//go:embed doc.go
+var doc string
 
 var Analyzer = &analysis.Analyzer{
 	Name:             "stdversion",
-	Doc:              Doc,
+	Doc:              analyzerutil.MustExtractDoc(doc, "stdversion"),
 	Requires:         []*analysis.Analyzer{inspect.Analyzer},
 	URL:              "https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/stdversion",
 	RunDespiteErrors: true,
@@ -64,8 +54,8 @@ func run(pass *analysis.Pass) (any, error) {
 		pkg     *types.Package
 		version string
 	}
-	memo := make(map[key]map[types.Object]string) // records symbol's minimum Go version
-	disallowedSymbols := func(pkg *types.Package, version string) map[types.Object]string {
+	memo := make(map[key]map[types.Object]stdlib.Symbol)
+	disallowedSymbols := func(pkg *types.Package, version string) map[types.Object]stdlib.Symbol {
 		k := key{pkg, version}
 		disallowed, ok := memo[k]
 		if !ok {
@@ -98,20 +88,12 @@ func run(pass *analysis.Pass) (any, error) {
 			if fileVersion != "" {
 				if obj, ok := pass.TypesInfo.Uses[n]; ok && obj.Pkg() != nil {
 					disallowed := disallowedSymbols(obj.Pkg(), fileVersion)
-					if minVersion, ok := disallowed[origin(obj)]; ok {
-						// Some symbols are accessible before their release but
-						// only with specific build tags unknown to us here.
-						// Avoid false positives in such cases.
-						// TODO(mkalil): move this check into typesinternal.TooNewStdSymbols.
-						if obj.Pkg().Path() == "testing/synctest" && versions.AtLeast(fileVersion, "go1.24") {
-							break // requires go1.24 && goexperiment.synctest || go1.25
-						}
-						noun := "module"
-						if fileVersion != pkgVersion {
-							noun = "file"
-						}
+					if sym, ok := disallowed[origin(obj)]; ok {
 						pass.ReportRangef(n, "%s.%s requires %v or later (%s is %s)",
-							obj.Pkg().Name(), obj.Name(), minVersion, noun, fileVersion)
+							obj.Pkg().Name(), sym.Name,
+							sym.Version,
+							cond(fileVersion != pkgVersion, "file", "module"),
+							fileVersion)
 					}
 				}
 			}
@@ -133,4 +115,12 @@ func origin(obj types.Object) types.Object {
 		}
 	}
 	return obj
+}
+
+func cond[T any](cond bool, t, f T) T {
+	if cond {
+		return t
+	} else {
+		return f
+	}
 }

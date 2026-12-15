@@ -18,7 +18,9 @@ import (
 	"golang.org/x/tools/internal/analysis/analyzerutil"
 	typeindexanalyzer "golang.org/x/tools/internal/analysis/typeindex"
 	"golang.org/x/tools/internal/astutil"
+	"golang.org/x/tools/internal/moreiters"
 	"golang.org/x/tools/internal/typeparams"
+	"golang.org/x/tools/internal/typesinternal"
 	"golang.org/x/tools/internal/typesinternal/typeindex"
 	"golang.org/x/tools/internal/versions"
 )
@@ -31,7 +33,7 @@ var MinMaxAnalyzer = &analysis.Analyzer{
 		typeindexanalyzer.Analyzer,
 	},
 	Run: minmax,
-	URL: "https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/modernize#minmax",
+	URL: "https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/modernize#hdr-Analyzer_minmax",
 }
 
 // The minmax pass replaces if/else statements with calls to min or max,
@@ -57,6 +59,7 @@ var MinMaxAnalyzer = &analysis.Analyzer{
 func minmax(pass *analysis.Pass) (any, error) {
 	var (
 		inspect = pass.ResultOf[inspect.Analyzer].(*inspector.Inspector)
+		index   = pass.ResultOf[typeindexanalyzer.Analyzer].(*typeindex.Index)
 		info    = pass.TypesInfo
 	)
 	// Check for user-defined min/max functions that can be removed
@@ -188,6 +191,14 @@ func minmax(pass *analysis.Pass) (any, error) {
 					return // min/max is too new
 				}
 
+				// If lhs0 is newly defined (x := a), ensure x is still used
+				// outside ifStmt so replacing "x := a; if x < b { x = b }"
+				// with "x := max(a, b)" does not leave x unused.
+				if fassign.Tok == token.DEFINE &&
+					moreiters.Every(index.Uses(info.Defs[lhs0.(*ast.Ident)]), curIfStmt.Contains) {
+					return
+				}
+
 				// pattern 2
 				pass.Report(analysis.Diagnostic{
 					// Highlight the condition a < b.
@@ -230,6 +241,7 @@ func minmax(pass *analysis.Pass) (any, error) {
 		if compare, ok := ifStmt.Cond.(*ast.BinaryExpr); ok &&
 			ifStmt.Init == nil &&
 			isInequality(compare.Op) != 0 &&
+			typesinternal.NoEffects(info, compare) &&
 			isAssignBlock(ifStmt.Body) {
 			// a blank var has no type.
 			if tLHS := info.TypeOf(ifStmt.Body.List[0].(*ast.AssignStmt).Lhs[0]); tLHS != nil && !maybeNaN(tLHS) {
@@ -281,18 +293,17 @@ func isSimpleAssign(n ast.Node) bool {
 }
 
 // maybeNaN reports whether t is (or may be) a floating-point type.
+// For a type parameter, it reports whether any type in its type set
+// is a floating-point type.
 func maybeNaN(t types.Type) bool {
-	// For now, we rely on core types.
-	// TODO(adonovan): In the post-core-types future,
-	// follow the approach of types.Checker.applyTypeFunc.
-	t = typeparams.CoreType(t)
-	if t == nil {
+	ts := typeparams.TypeSetOf(t)
+	if ts.Unrestricted() {
 		return true // fail safe
 	}
-	if basic, ok := t.(*types.Basic); ok && basic.Info()&types.IsFloat != 0 {
-		return true
-	}
-	return false
+	return moreiters.Any(ts.UnderlyingTypes(), func(u types.Type) bool {
+		basic, ok := u.(*types.Basic)
+		return ok && basic.Info()&types.IsFloat != 0
+	})
 }
 
 // checkUserDefinedMinMax looks for user-defined min/max functions that are
@@ -301,8 +312,24 @@ func checkUserDefinedMinMax(pass *analysis.Pass) {
 	index := pass.ResultOf[typeindexanalyzer.Analyzer].(*typeindex.Index)
 
 	// Look up min and max functions by name in package scope
+nextFunc:
 	for _, funcName := range []string{"min", "max"} {
 		if fn, ok := pass.Pkg.Scope().Lookup(funcName).(*types.Func); ok {
+			// Built-ins cannot be used as function values or explicitly
+			// instantiated. Require every reference to be a direct call,
+			// allowing parentheses around the callee.
+			for use := range index.Uses(fn) {
+				callee := use.UnparenEnclosing()
+				if callee.ParentEdgeKind() != edge.CallExpr_Fun {
+					continue nextFunc
+				}
+				// Built-in min/max calls cannot discard their results.
+				switch callee.Parent().UnparenEnclosing().ParentEdgeKind() {
+				case edge.ExprStmt_X, edge.DeferStmt_Call, edge.GoStmt_Call:
+					continue nextFunc
+				}
+			}
+
 			// Use typeindex to get the FuncDecl directly
 			if def, ok := index.Def(fn); ok {
 				decl := def.Parent().Node().(*ast.FuncDecl)
@@ -361,18 +388,18 @@ func canUseBuiltinMinMax(fn *types.Func, body *ast.BlockStmt) bool {
 		return false
 	}
 
-	return hasMinMaxLogic(body, fn.Name())
+	return hasMinMaxLogic(body, fn.Name(), sig.Params().At(0).Name(), sig.Params().At(1).Name())
 }
 
 // hasMinMaxLogic checks if the function body implements simple min/max logic.
-func hasMinMaxLogic(body *ast.BlockStmt, funcName string) bool {
+func hasMinMaxLogic(body *ast.BlockStmt, funcName, param0, param1 string) bool {
 	// Pattern 1: Single if/else statement
 	if len(body.List) == 1 {
 		if ifStmt, ok := body.List[0].(*ast.IfStmt); ok {
 			// Get the "false" result from the else block
 			if elseBlock, ok := ifStmt.Else.(*ast.BlockStmt); ok && len(elseBlock.List) == 1 {
 				if elseRet, ok := elseBlock.List[0].(*ast.ReturnStmt); ok && len(elseRet.Results) == 1 {
-					return checkMinMaxPattern(ifStmt, elseRet.Results[0], funcName)
+					return checkMinMaxPattern(ifStmt, elseRet.Results[0], funcName, param0, param1)
 				}
 			}
 		}
@@ -382,7 +409,7 @@ func hasMinMaxLogic(body *ast.BlockStmt, funcName string) bool {
 	if len(body.List) == 2 {
 		if ifStmt, ok := body.List[0].(*ast.IfStmt); ok && ifStmt.Else == nil {
 			if retStmt, ok := body.List[1].(*ast.ReturnStmt); ok && len(retStmt.Results) == 1 {
-				return checkMinMaxPattern(ifStmt, retStmt.Results[0], funcName)
+				return checkMinMaxPattern(ifStmt, retStmt.Results[0], funcName, param0, param1)
 			}
 		}
 	}
@@ -394,7 +421,8 @@ func hasMinMaxLogic(body *ast.BlockStmt, funcName string) bool {
 // ifStmt: the if statement to check
 // falseResult: the expression returned when the condition is false
 // funcName: "min" or "max"
-func checkMinMaxPattern(ifStmt *ast.IfStmt, falseResult ast.Expr, funcName string) bool {
+// param0, param1: the two parameter names for the function.
+func checkMinMaxPattern(ifStmt *ast.IfStmt, falseResult ast.Expr, funcName, param0, param1 string) bool {
 	// Must have condition with comparison
 	cmp, ok := ifStmt.Cond.(*ast.BinaryExpr)
 	if !ok {
@@ -417,10 +445,24 @@ func checkMinMaxPattern(ifStmt *ast.IfStmt, falseResult ast.Expr, funcName strin
 		return false // Not a comparison operator
 	}
 
-	t := thenRet.Results[0] // "true" result
-	f := falseResult        // "false" result
-	x := cmp.X              // left operand
-	y := cmp.Y              // right operand
+	t := thenRet.Results[0]     // "true" result
+	f := falseResult            // "false" result
+	x, ok := cmp.X.(*ast.Ident) // left operand
+	if !ok {
+		return false // Not a basic min/max comparison
+	}
+	y, ok := cmp.Y.(*ast.Ident) // right operand
+	if !ok {
+		return false // Not a basic min/max comparison
+	}
+
+	// Check that the min max algorithm uses the function's params
+	// Which param corresponds to which part of the operation doesn't matter,
+	// so we have to try both.
+	if !(param0 == x.Name && param1 == y.Name ||
+		param0 == y.Name && param1 == x.Name) {
+		return false
+	}
 
 	// Check operand order and adjust sign accordingly
 	if astutil.EqualSyntax(t, x) && astutil.EqualSyntax(f, y) {
@@ -433,19 +475,4 @@ func checkMinMaxPattern(ifStmt *ast.IfStmt, falseResult ast.Expr, funcName strin
 
 	// Check if the sign matches the function name
 	return cond(sign < 0, "min", "max") == funcName
-}
-
-// -- utils --
-
-func is[T any](x any) bool {
-	_, ok := x.(T)
-	return ok
-}
-
-func cond[T any](cond bool, t, f T) T {
-	if cond {
-		return t
-	} else {
-		return f
-	}
 }

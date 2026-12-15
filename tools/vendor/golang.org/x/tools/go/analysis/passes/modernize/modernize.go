@@ -17,16 +17,14 @@ import (
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
-	"golang.org/x/tools/go/ast/edge"
 	"golang.org/x/tools/go/ast/inspector"
 	"golang.org/x/tools/internal/analysis/analyzerutil"
-	"golang.org/x/tools/internal/refactor"
-	"golang.org/x/tools/internal/typesinternal/typeindex"
-
 	"golang.org/x/tools/internal/moreiters"
 	"golang.org/x/tools/internal/packagepath"
+	"golang.org/x/tools/internal/refactor"
 	"golang.org/x/tools/internal/stdlib"
 	"golang.org/x/tools/internal/typesinternal"
+	"golang.org/x/tools/internal/typesinternal/typeindex"
 )
 
 //go:embed doc.go
@@ -35,30 +33,38 @@ var doc string
 // Suite lists all modernize analyzers.
 var Suite = []*analysis.Analyzer{
 	AnyAnalyzer,
-	atomicTypesAnalyzer,
-	// AppendClippedAnalyzer, // not nil-preserving!
-	// BLoopAnalyzer, // may skew benchmark results, see golang/go#74967
-	FmtAppendfAnalyzer,
+	AtomicTypesAnalyzer,
+	EmbedLitAnalyzer,
+	ErrorsAsTypeAnalyzer,
 	ForVarAnalyzer,
+	importCommentAnalyzer, // awaiting public symbol
 	MapsLoopAnalyzer,
 	MinMaxAnalyzer,
 	NewExprAnalyzer,
-	OmitZeroAnalyzer,
-	plusBuildAnalyzer,
+	PlusBuildAnalyzer,
 	RangeIntAnalyzer,
+	reflectTypeAssertAnalyzer, // awaiting public symbol
 	ReflectTypeForAnalyzer,
-	slicesbackwardAnalyzer,
+	slicesBackwardAnalyzer, // awaiting public symbol
+	slicesClipAnalyzer,     // awaiting public symbol
 	SlicesContainsAnalyzer,
-	// SlicesDeleteAnalyzer, // not nil-preserving!
 	SlicesSortAnalyzer,
-	stditeratorsAnalyzer,
-	stringscutAnalyzer,
+	StdIteratorsAnalyzer,
+	StringsCutAnalyzer,
 	StringsCutPrefixAnalyzer,
 	StringsSeqAnalyzer,
 	StringsBuilderAnalyzer,
 	TestingContextAnalyzer,
-	unsafeFuncsAnalyzer,
+	unsafeFuncsAnalyzer, // awaiting public symbol
 	WaitGroupGoAnalyzer,
+
+	// Not included:
+	//
+	// AppendClippedAnalyzer, 	// not nil-preserving
+	// BLoopAnalyzer, 		// may skew benchmark results, see golang/go#74967
+	// FmtAppendfAnalyzer, 		// makes code less clear, see golang/go#77581
+	// OmitZeroAnalyzer, 		// other packages may read the omitempty tag, see golang/go#83236
+	// SlicesDeleteAnalyzer, 	// not nil-preserving
 }
 
 // -- helpers --
@@ -117,17 +123,8 @@ func filesUsingGoVersion(pass *analysis.Pass, version string) iter.Seq[inspector
 // specified standard packages or their dependencies.
 func within(pass *analysis.Pass, pkgs ...string) bool {
 	path := pass.Pkg.Path()
-	return packagepath.IsStdPackage(path) &&
+	return packagepath.MaybeStdPackage(path) &&
 		moreiters.Contains(stdlib.Dependencies(pkgs...), path)
-}
-
-// unparenEnclosing removes enclosing parens from cur in
-// preparation for a call to [Cursor.ParentEdge].
-func unparenEnclosing(cur inspector.Cursor) inspector.Cursor {
-	for cur.ParentEdgeKind() == edge.ParenExpr_X {
-		cur = cur.Parent()
-	}
-	return cur
 }
 
 var (
@@ -140,10 +137,12 @@ var (
 	builtinMake    = types.Universe.Lookup("make")
 	builtinNew     = types.Universe.Lookup("new")
 	builtinNil     = types.Universe.Lookup("nil")
+	builtinRecover = types.Universe.Lookup("recover")
 	builtinString  = types.Universe.Lookup("string")
 	builtinTrue    = types.Universe.Lookup("true")
 	byteSliceType  = types.NewSlice(types.Typ[types.Byte])
 	omitemptyRegex = regexp.MustCompile(`(?:^json| json):"[^"]*(,omitempty)(?:"|,[^"]*")\s?`)
+	errorType      = types.Universe.Lookup("error").Type()
 )
 
 // lookup returns the symbol denoted by name at the position of the cursor.
@@ -151,6 +150,16 @@ func lookup(info *types.Info, cur inspector.Cursor, name string) types.Object {
 	scope := typesinternal.EnclosingScope(info, cur)
 	_, obj := scope.LookupParent(name, cur.Node().Pos())
 	return obj
+}
+
+// uses reports whether the subtree cur contains a use of obj.
+func uses(index *typeindex.Index, cur inspector.Cursor, obj types.Object) bool {
+	for use := range index.Uses(obj) {
+		if cur.Contains(use) {
+			return true
+		}
+	}
+	return false
 }
 
 func first[T any](x T, _ any) T { return x }
@@ -187,4 +196,68 @@ func isLocal(obj types.Object) bool {
 		depth++
 	}
 	return depth >= 4
+}
+
+func is[T any](x any) bool {
+	_, ok := x.(T)
+	return ok
+}
+
+func cond[T any](cond bool, t, f T) T {
+	if cond {
+		return t
+	} else {
+		return f
+	}
+}
+
+// hasCgoType reports whether formatting t with [types.TypeString] could emit a
+// Cgo-generated _Ctype_* or _Cfunc_* identifier.
+func hasCgoType(t types.Type) bool {
+	switch t := t.(type) {
+	case typesinternal.NamedOrAlias:
+		name := t.Obj().Name()
+		if strings.HasPrefix(name, "_Ctype_") || strings.HasPrefix(name, "_Cfunc_") {
+			return true
+		}
+		// Do not recurse into Underlying/Rhs: TypeString formats a named or
+		// alias type by its own name and type arguments.
+		return moreiters.Any(t.TypeArgs().Types(), hasCgoType)
+	case *types.Pointer:
+		return hasCgoType(t.Elem())
+	case *types.Slice:
+		return hasCgoType(t.Elem())
+	case *types.Array:
+		return hasCgoType(t.Elem())
+	case *types.Chan:
+		return hasCgoType(t.Elem())
+	case *types.Map:
+		return hasCgoType(t.Key()) || hasCgoType(t.Elem())
+	case *types.Struct:
+		return moreiters.Any(t.Fields(), func(f *types.Var) bool {
+			return hasCgoType(f.Type())
+		})
+	case *types.Interface:
+		return moreiters.Any(t.ExplicitMethods(), func(m *types.Func) bool {
+			return hasCgoType(m.Type())
+		}) || moreiters.Any(t.EmbeddedTypes(), hasCgoType)
+	case *types.Signature:
+		// Ignore Recv (method signatures are reached from Interface) and
+		// TypeParams (value types cannot be generic signatures).
+		return hasCgoType(t.Params()) || hasCgoType(t.Results())
+	case *types.Tuple:
+		return moreiters.Any(t.Variables(), func(v *types.Var) bool {
+			return hasCgoType(v.Type())
+		})
+	case *types.Union:
+		return moreiters.Any(t.Terms(), func(term *types.Term) bool {
+			return hasCgoType(term.Type())
+		})
+	case *types.Basic, *types.TypeParam:
+		// TypeString formats Basic and TypeParam by their own Go name,
+		// not their constraints.
+		return false
+	default:
+		panic(t)
+	}
 }

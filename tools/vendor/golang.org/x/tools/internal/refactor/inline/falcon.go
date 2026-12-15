@@ -13,6 +13,7 @@ import (
 	"go/format"
 	"go/token"
 	"go/types"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -124,10 +125,19 @@ func falcon(logf func(string, ...any), fset *token.FileSet, params map[*types.Va
 	// type mapping
 	st.int = st.typename(types.Typ[types.Int])
 	st.any = "interface{}" // don't use "any" as it may be shadowed
-	for obj, info := range st.params {
+
+	// Sort params by Index for determinism
+	sortedParams := make([]*types.Var, 0, len(st.params))
+	for obj := range st.params {
 		if isBasic(obj.Type(), types.IsConstType) {
-			info.FalconType = st.typename(obj.Type())
+			sortedParams = append(sortedParams, obj)
 		}
+	}
+	slices.SortFunc(sortedParams, func(a, b *types.Var) int {
+		return st.params[a].Index - st.params[b].Index
+	})
+	for _, obj := range sortedParams {
+		st.params[obj].FalconType = st.typename(obj.Type())
 	}
 
 	st.stmt(st.decl.Body)
@@ -377,8 +387,17 @@ func (st *falconState) fieldTypes(fields *ast.FieldList) {
 // redundant constraints than to avoid them.
 func (st *falconState) expr(e ast.Expr) (res any) { // = types.TypeAndValue | ast.Expr
 	tv := st.info.Types[e]
-	if tv.Value != nil {
-		// A constant value overrides any other result.
+	// A constant value overrides any other result.
+	//
+	// However, an untyped constant converted to a type
+	// parameter (e.g. the 1 in 1<<n+x, where x is of type T)
+	// is recorded as a constant of type T, which has no
+	// falcon type. Such constants are treated as non-constant,
+	// as are conversions T(x); the cases below all yield nil
+	// for them. (This means we do not detect e.g. overflow in T.
+	// A more precise treatment would emit a constraint for each
+	// type in T's type set.) See go.dev/issue/83129.
+	if tv.Value != nil && is[*types.Basic](tv.Type.Underlying()) {
 		defer func() { res = tv }()
 	}
 
@@ -494,11 +513,11 @@ func (st *falconState) expr(e ast.Expr) (res any) { // = types.TypeAndValue | as
 				if kX != nil {
 					// string
 					x = st.toExpr(kX)
-				} else if arr, ok := typeparams.CoreType(typeparams.Deref(st.info.TypeOf(e.X))).(*types.Array); ok {
-					// array, *array
+				} else if n, ok := minArrayLen(st.info.TypeOf(e.X)); ok {
+					// array, *array (or a type parameter including them)
 					x = &ast.CompositeLit{
 						Type: &ast.ArrayType{
-							Len: makeIntLit(arr.Len()),
+							Len: makeIntLit(n),
 							Elt: makeIdent(st.int),
 						},
 					}
@@ -559,11 +578,11 @@ func (st *falconState) expr(e ast.Expr) (res any) { // = types.TypeAndValue | as
 		if kX != nil {
 			// string
 			x = st.toExpr(kX)
-		} else if arr, ok := typeparams.CoreType(typeparams.Deref(st.info.TypeOf(e.X))).(*types.Array); ok {
-			// array, *array
+		} else if n, ok := minArrayLen(st.info.TypeOf(e.X)); ok {
+			// array, *array (or a type parameter including them)
 			x = &ast.CompositeLit{
 				Type: &ast.ArrayType{
-					Len: makeIntLit(arr.Len()),
+					Len: makeIntLit(n),
 					Elt: makeIdent(st.int),
 				},
 			}
