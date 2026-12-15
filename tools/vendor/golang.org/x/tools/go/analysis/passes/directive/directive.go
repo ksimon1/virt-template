@@ -2,10 +2,10 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package directive defines an Analyzer that checks known Go toolchain directives.
 package directive
 
 import (
+	_ "embed"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -17,25 +17,12 @@ import (
 	"golang.org/x/tools/internal/analysis/analyzerutil"
 )
 
-const Doc = `check Go toolchain directives such as //go:debug
-
-This analyzer checks for problems with known Go toolchain directives
-in all Go source files in a package directory, even those excluded by
-//go:build constraints, and all non-Go source files too.
-
-For //go:debug (see https://go.dev/doc/godebug), the analyzer checks
-that the directives are placed only in Go source files, only above the
-package comment, and only in package main or *_test.go files.
-
-Support for other known directives may be added in the future.
-
-This analyzer does not check //go:build, which is handled by the
-buildtag analyzer.
-`
+//go:embed doc.go
+var doc string
 
 var Analyzer = &analysis.Analyzer{
 	Name: "directive",
-	Doc:  Doc,
+	Doc:  analyzerutil.MustExtractDoc(doc, "directive"),
 	URL:  "https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/directive",
 	Run:  runDirective,
 }
@@ -139,7 +126,7 @@ func (check *checker) nonGoFile(pos token.Pos, fullText string) {
 				inStar = false
 				continue
 			}
-			line, inStar = stringsCutPrefix(line, "/*")
+			line, inStar = strings.CutPrefix(line, "/*")
 			if !inStar {
 				break
 			}
@@ -193,12 +180,4 @@ func (check *checker) comment(pos token.Pos, line string) {
 			check.pass.Reportf(pos, "//go:debug directive only valid before package declaration")
 		}
 	}
-}
-
-// Go 1.20 strings.CutPrefix.
-func stringsCutPrefix(s, prefix string) (after string, found bool) {
-	if !strings.HasPrefix(s, prefix) {
-		return s, false
-	}
-	return s[len(prefix):], true
 }

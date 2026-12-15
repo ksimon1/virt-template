@@ -21,53 +21,79 @@ import (
 // from the specified package, plus any necessary edits to the file's
 // import declaration to add a new import.
 //
-// If the import already exists, and is accessible at pos, AddImport
+// If poses is non-empty, AddImport ensures that the chosen package prefix
+// is accessible and unshadowed at all specified positions.
+//
+// If the import already exists, and is accessible at all poses, AddImport
 // returns the existing name and no edits. (If the existing import is
 // a dot import, the prefix is "".)
 //
 // Otherwise, it adds a new import, using a local name derived from
-// the preferred name. To request a blank import, use a preferredName
-// of "_", and discard the prefix result; member is ignored in this
-// case.
+// the preferred name that is unshadowed at all poses. To request a blank
+// import, use a preferredName of "_", and discard the prefix result;
+// member is ignored in this case.
 //
 // AddImport accepts the caller's implicit claim that the imported
 // package declares member.
 //
 // AddImport does not mutate its arguments.
-func AddImport(info *types.Info, file *ast.File, preferredName, pkgpath, member string, pos token.Pos) (prefix string, edits []Edit) {
-	// Find innermost enclosing lexical block.
-	scope := info.Scopes[file].Innermost(pos)
-	if scope == nil {
-		panic("no enclosing lexical block")
+func AddImport(info *types.Info, file *ast.File, preferredName, pkgpath, member string, poses ...token.Pos) (prefix string, edits []Edit) {
+	fileScope := info.Scopes[file]
+	if fileScope == nil {
+		panic("no file scope")
+	}
+
+	scopes := make([]*types.Scope, len(poses))
+	for i, pos := range poses {
+		// fileScope is a half-open interval [FileStart, FileEnd), so
+		// fileScope.Contains(FileEnd) is false. If pos is at EOF
+		// (e.g. a parser-synthesized Rbrace or insertion at FileEnd),
+		// look up the innermost scope at FileEnd-1 (golang/go#82678).
+		if pos == fileScope.End() && pos > fileScope.Pos() {
+			pos--
+		}
+		scopes[i] = fileScope.Innermost(pos)
+		if scopes[i] == nil {
+			panic("no enclosing lexical block")
+		}
 	}
 
 	// Is there an existing import of this package?
-	// If so, are we in its scope? (not shadowed)
+	// If so, are we in its scope at all poses? (not shadowed)
+specs:
 	for _, spec := range file.Imports {
 		pkgname := info.PkgNameOf(spec)
 		if pkgname != nil && pkgname.Imported().Path() == pkgpath {
-			name := pkgname.Name()
 			if preferredName == "_" {
 				// Request for blank import; any existing import will do.
 				return "", nil
 			}
+			name := pkgname.Name()
+			prefix, ident := name+".", name
 			if name == "." {
-				// The scope of ident must be the file scope.
-				if s, _ := scope.LookupParent(member, pos); s == info.Scopes[file] {
-					return "", nil
-				}
-			} else if _, obj := scope.LookupParent(name, pos); obj == pkgname {
-				return name + ".", nil
+				prefix, ident = "", member
 			}
+			// The scope of ident must be the file scope at all poses.
+			for i, pos := range poses {
+				if s, _ := scopes[i].LookupParent(ident, pos); s != fileScope {
+					continue specs
+				}
+			}
+			return prefix, nil
 		}
 	}
 
 	// We must add a new import.
 
-	// Ensure we have a fresh name.
+	// Ensure we have a fresh name unshadowed at all poses and file scope.
 	newName := preferredName
 	if preferredName != "_" {
-		newName = FreshName(scope, pos, preferredName)
+		// No position scope check needed, only check file scope.
+		if len(poses) == 0 {
+			scopes = []*types.Scope{fileScope}
+			poses = []token.Pos{token.NoPos}
+		}
+		newName = freshName(scopes, poses, preferredName)
 		prefix = newName + "."
 	}
 
@@ -99,30 +125,39 @@ func AddImportEdits(file *ast.File, name, pkgpath string) []Edit {
 	}
 
 	// Create a new import declaration either before the first existing
-	// declaration (which must exist), including its comments; or
-	// inside the declaration, if it is an import group.
-	decl0 := file.Decls[0]
-	before := decl0.Pos()
-	switch decl0 := decl0.(type) {
-	case *ast.GenDecl:
-		if decl0.Doc != nil {
-			before = decl0.Doc.Pos()
+	// declaration (if it exists), including its comments; or at the end of the
+	// file (if there are no decls); or inside the declaration, if it is an
+	// import group.
+	var (
+		before token.Pos
+		decl0  ast.Decl
+	)
+	if len(file.Decls) > 0 {
+		decl0 = file.Decls[0]
+		before = decl0.Pos()
+		switch decl0 := decl0.(type) {
+		case *ast.GenDecl:
+			if decl0.Doc != nil {
+				before = decl0.Doc.Pos()
+			}
+		case *ast.FuncDecl:
+			if decl0.Doc != nil {
+				before = decl0.Doc.Pos()
+			}
 		}
-	case *ast.FuncDecl:
-		if decl0.Doc != nil {
-			before = decl0.Doc.Pos()
-		}
+	} else {
+		before = file.FileEnd
 	}
 	var pos token.Pos
 	if gd, ok := decl0.(*ast.GenDecl); ok && gd.Tok == token.IMPORT && gd.Rparen.IsValid() {
 		// Have existing grouped import ( ... ) decl.
-		if packagepath.IsStdPackage(pkgpath) && len(gd.Specs) > 0 {
+		if packagepath.MaybeStdPackage(pkgpath) && len(gd.Specs) > 0 {
 			// Add spec for a std package before
 			// first existing spec, followed by
 			// a blank line if the next one is non-std.
 			first := gd.Specs[0].(*ast.ImportSpec)
 			pos = first.Pos()
-			if !packagepath.IsStdPackage(first.Path.Value) {
+			if !packagepath.MaybeStdPackage(first.Path.Value) {
 				newText += "\n"
 			}
 			newText += "\n\t"
