@@ -33,7 +33,7 @@ import (
 )
 
 type Interface interface {
-	Discovery() discovery.DiscoveryInterface
+	Discovery() discovery.DiscoveryInterfaces
 	TemplateV1alpha1() templatev1alpha1.TemplateV1alpha1Interface
 	TemplateV1beta1() templatev1beta1.TemplateV1beta1Interface
 }
@@ -56,7 +56,7 @@ func (c *Clientset) TemplateV1beta1() templatev1beta1.TemplateV1beta1Interface {
 }
 
 // Discovery retrieves the DiscoveryClient
-func (c *Clientset) Discovery() discovery.DiscoveryInterface {
+func (c *Clientset) Discovery() discovery.DiscoveryInterfaces {
 	if c == nil {
 		return nil
 	}
